@@ -57,7 +57,7 @@ elif command == ".tables":
                 table_names.append(table_name)
 
         print(" ".join(table_names))
-elif command.startswith("SELECT COUNT(*) FROM "):
+elif command.lower().startswith("select count(*) from "):
     table_name = command.split(" ")[-1]
     with open(database_file_path, "rb") as database_file:
         database_file.seek(16)
