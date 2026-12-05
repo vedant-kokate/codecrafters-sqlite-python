@@ -57,5 +57,42 @@ elif command == ".tables":
                 table_names.append(table_name)
 
         print(" ".join(table_names))
+elif command.startswith("SELECT COUNT(*) FROM "):
+    table_name = command.split(" ")[-1]
+    with open(database_file_path, "rb") as database_file:
+        database_file.seek(16)
+        page_size = int.from_bytes(database_file.read(2), byteorder="big")
+        database_file.seek(0)
+        schema_page = database_file.read(page_size)
+        cell_count = int.from_bytes(schema_page[103:105], byteorder="big")
+        root_page = 0
+
+        for index in range(cell_count):
+            cell_offset = int.from_bytes(schema_page[108 + index * 2:110 + index * 2], byteorder="big")
+            _, cursor = read_varint(schema_page, cell_offset)
+            _, cursor = read_varint(schema_page, cursor)
+            header_size, header_cursor = read_varint(schema_page, cursor)
+            serial_types = []
+            while header_cursor < cursor + header_size:
+                serial_type, header_cursor = read_varint(schema_page, header_cursor)
+                serial_types.append(serial_type)
+
+            body_offset = cursor + header_size
+            name_offset = body_offset + sum((serial_type - 13) // 2 for serial_type in serial_types[:2])
+            name_length = (serial_types[2] - 13) // 2
+            schema_table_name = schema_page[name_offset:name_offset + name_length].decode("utf-8")
+            if schema_table_name == table_name:
+                rootpage_offset = name_offset + name_length
+                rootpage_length = {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 8}[serial_types[3]]
+                root_page = int.from_bytes(
+                    schema_page[rootpage_offset:rootpage_offset + rootpage_length],
+                    byteorder="big",
+                    signed=True,
+                )
+                break
+
+        database_file.seek((root_page - 1) * page_size)
+        table_page = database_file.read(page_size)
+        print(int.from_bytes(table_page[3:5], byteorder="big"))
 else:
     print(f"Invalid command: {command}")
