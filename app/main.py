@@ -71,9 +71,9 @@ elif command == ".tables":
         print(" ".join(table_names))
 elif command.lower().startswith("select "):
     query_parts = command.split()
-    column_name = query_parts[1]
     table_name = query_parts[-1]
-    is_count = column_name.lower() == "count(*)"
+    selected_columns = [column.strip() for column in " ".join(query_parts[1:-2]).split(",")]
+    is_count = len(selected_columns) == 1 and selected_columns[0].lower() == "count(*)"
     with open(database_file_path, "rb") as database_file:
         database_file.seek(16)
         page_size = int.from_bytes(database_file.read(2), byteorder="big")
@@ -115,7 +115,7 @@ elif command.lower().startswith("select "):
                         if not column_parts or column_parts[0].upper() in {"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"}:
                             continue
                         stored_columns.append(column_parts[0].strip('"`[]'))
-                    column_index = stored_columns.index(column_name)
+                    column_indices = [stored_columns.index(column) for column in selected_columns]
                 break
 
         database_file.seek((root_page - 1) * page_size)
@@ -134,9 +134,11 @@ elif command.lower().startswith("select "):
                 while header_cursor < body_offset:
                     serial_type, header_cursor = read_varint(table_page, header_cursor)
                     serial_types.append(serial_type)
-                value_offset = body_offset + sum(serial_type_length(serial_type) for serial_type in serial_types[:column_index])
-                value_length = serial_type_length(serial_types[column_index])
-                value = table_page[value_offset:value_offset + value_length].decode("utf-8")
-                print(value)
+                values = []
+                for column_index in column_indices:
+                    value_offset = body_offset + sum(serial_type_length(serial_type) for serial_type in serial_types[:column_index])
+                    value_length = serial_type_length(serial_types[column_index])
+                    values.append(table_page[value_offset:value_offset + value_length].decode("utf-8"))
+                print("|".join(values))
 else:
     print(f"Invalid command: {command}")
