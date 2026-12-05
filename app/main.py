@@ -71,8 +71,12 @@ elif command == ".tables":
         print(" ".join(table_names))
 elif command.lower().startswith("select "):
     query_parts = command.split()
-    table_name = query_parts[-1]
-    selected_columns = [column.strip() for column in " ".join(query_parts[1:-2]).split(",")]
+    from_index = next(index for index, part in enumerate(query_parts) if part.lower() == "from")
+    where_index = next((index for index, part in enumerate(query_parts) if part.lower() == "where"), len(query_parts))
+    table_name = query_parts[from_index + 1]
+    selected_columns = [column.strip() for column in " ".join(query_parts[1:from_index]).split(",")]
+    where_column = query_parts[where_index + 1] if where_index < len(query_parts) else None
+    where_value = query_parts[where_index + 3].strip("'\"") if where_column else None
     is_count = len(selected_columns) == 1 and selected_columns[0].lower() == "count(*)"
     with open(database_file_path, "rb") as database_file:
         database_file.seek(16)
@@ -116,6 +120,7 @@ elif command.lower().startswith("select "):
                             continue
                         stored_columns.append(column_parts[0].strip('"`[]'))
                     column_indices = [stored_columns.index(column) for column in selected_columns]
+                    where_column_index = stored_columns.index(where_column) if where_column else None
                 break
 
         database_file.seek((root_page - 1) * page_size)
@@ -134,6 +139,14 @@ elif command.lower().startswith("select "):
                 while header_cursor < body_offset:
                     serial_type, header_cursor = read_varint(table_page, header_cursor)
                     serial_types.append(serial_type)
+                if where_column_index is not None:
+                    value_offset = body_offset + sum(
+                        serial_type_length(serial_type) for serial_type in serial_types[:where_column_index]
+                    )
+                    value_length = serial_type_length(serial_types[where_column_index])
+                    value = table_page[value_offset:value_offset + value_length].decode("utf-8")
+                    if value != where_value:
+                        continue
                 values = []
                 for column_index in column_indices:
                     value_offset = body_offset + sum(serial_type_length(serial_type) for serial_type in serial_types[:column_index])
