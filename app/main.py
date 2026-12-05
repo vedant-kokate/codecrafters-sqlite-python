@@ -28,6 +28,22 @@ def serial_type_length(serial_type):
     return (serial_type - 12) // 2
 
 
+def read_table_leaf_pages(database_file, root_page, page_size):
+    pages_to_visit = [root_page]
+    while pages_to_visit:
+        page_number = pages_to_visit.pop()
+        database_file.seek((page_number - 1) * page_size)
+        page = database_file.read(page_size)
+        if page[0] == 5:
+            cell_count = int.from_bytes(page[3:5], byteorder="big")
+            pages_to_visit.append(int.from_bytes(page[8:12], byteorder="big"))
+            for index in range(cell_count):
+                cell_offset = int.from_bytes(page[12 + index * 2:14 + index * 2], byteorder="big")
+                pages_to_visit.append(int.from_bytes(page[cell_offset:cell_offset + 4], byteorder="big"))
+        else:
+            yield page
+
+
 database_file_path = sys.argv[1]
 command = sys.argv[2]
 
@@ -76,7 +92,7 @@ elif command.lower().startswith("select "):
     table_name = query_parts[from_index + 1]
     selected_columns = [column.strip() for column in " ".join(query_parts[1:from_index]).split(",")]
     where_column = query_parts[where_index + 1] if where_index < len(query_parts) else None
-    where_value = query_parts[where_index + 3].strip("'\"") if where_column else None
+    where_value = " ".join(query_parts[where_index + 3:]).strip("'\"") if where_column else None
     is_count = len(selected_columns) == 1 and selected_columns[0].lower() == "count(*)"
     with open(database_file_path, "rb") as database_file:
         database_file.seek(16)
@@ -114,32 +130,45 @@ elif command.lower().startswith("select "):
                     create_statement = schema_page[sql_offset:sql_offset + sql_length].decode("utf-8")
                     definitions = create_statement[create_statement.index("(") + 1:create_statement.rindex(")")].split(",")
                     stored_columns = []
+                    rowid_columns = set()
                     for definition in definitions:
                         column_parts = definition.strip().split()
                         if not column_parts or column_parts[0].upper() in {"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"}:
                             continue
-                        stored_columns.append(column_parts[0].strip('"`[]'))
-                    column_indices = [stored_columns.index(column) for column in selected_columns]
+                        column_name = column_parts[0].strip('"`[]')
+                        stored_columns.append(column_name)
+                        if (
+                            len(column_parts) >= 4
+                            and column_parts[1].upper() == "INTEGER"
+                            and column_parts[2].upper() == "PRIMARY"
+                            and column_parts[3].upper() == "KEY"
+                        ):
+                            rowid_columns.add(column_name)
+                    column_indices = [None if column in rowid_columns else stored_columns.index(column) for column in selected_columns]
                     where_column_index = stored_columns.index(where_column) if where_column else None
+                    where_uses_rowid = where_column in rowid_columns if where_column else False
                 break
 
-        database_file.seek((root_page - 1) * page_size)
-        table_page = database_file.read(page_size)
-        cell_count = int.from_bytes(table_page[3:5], byteorder="big")
-        if is_count:
-            print(cell_count)
-        else:
+        total_cell_count = 0
+        for table_page in read_table_leaf_pages(database_file, root_page, page_size):
+            cell_count = int.from_bytes(table_page[3:5], byteorder="big")
+            total_cell_count += cell_count
+            if is_count:
+                continue
             for index in range(cell_count):
                 cell_offset = int.from_bytes(table_page[8 + index * 2:10 + index * 2], byteorder="big")
                 _, cursor = read_varint(table_page, cell_offset)
-                _, cursor = read_varint(table_page, cursor)
+                rowid, cursor = read_varint(table_page, cursor)
                 header_size, header_cursor = read_varint(table_page, cursor)
                 body_offset = cursor + header_size
                 serial_types = []
                 while header_cursor < body_offset:
                     serial_type, header_cursor = read_varint(table_page, header_cursor)
                     serial_types.append(serial_type)
-                if where_column_index is not None:
+                if where_uses_rowid:
+                    if str(rowid) != where_value:
+                        continue
+                elif where_column_index is not None:
                     value_offset = body_offset + sum(
                         serial_type_length(serial_type) for serial_type in serial_types[:where_column_index]
                     )
@@ -149,9 +178,14 @@ elif command.lower().startswith("select "):
                         continue
                 values = []
                 for column_index in column_indices:
+                    if column_index is None:
+                        values.append(str(rowid))
+                        continue
                     value_offset = body_offset + sum(serial_type_length(serial_type) for serial_type in serial_types[:column_index])
                     value_length = serial_type_length(serial_types[column_index])
                     values.append(table_page[value_offset:value_offset + value_length].decode("utf-8"))
                 print("|".join(values))
+        if is_count:
+            print(total_cell_count)
 else:
     print(f"Invalid command: {command}")
