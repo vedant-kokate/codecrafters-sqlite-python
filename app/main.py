@@ -57,8 +57,11 @@ elif command == ".tables":
                 table_names.append(table_name)
 
         print(" ".join(table_names))
-elif command.lower().startswith("select count(*) from "):
-    table_name = command.split(" ")[-1]
+elif command.lower().startswith("select "):
+    query_parts = command.split()
+    column_name = query_parts[1]
+    table_name = query_parts[-1]
+    is_count = column_name.lower() == "count(*)"
     with open(database_file_path, "rb") as database_file:
         database_file.seek(16)
         page_size = int.from_bytes(database_file.read(2), byteorder="big")
@@ -89,10 +92,46 @@ elif command.lower().startswith("select count(*) from "):
                     byteorder="big",
                     signed=True,
                 )
+                if not is_count:
+                    sql_offset = rootpage_offset + rootpage_length
+                    sql_length = (serial_types[4] - 13) // 2
+                    create_statement = schema_page[sql_offset:sql_offset + sql_length].decode("utf-8")
+                    definitions = create_statement[create_statement.index("(") + 1:create_statement.rindex(")")].split(",")
+                    stored_columns = []
+                    for definition in definitions:
+                        column_parts = definition.strip().split()
+                        if not column_parts or column_parts[0].upper() in {"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"}:
+                            continue
+                        is_rowid_alias = (
+                            len(column_parts) >= 4
+                            and column_parts[1].upper() == "INTEGER"
+                            and column_parts[2].upper() == "PRIMARY"
+                            and column_parts[3].upper() == "KEY"
+                        )
+                        if not is_rowid_alias:
+                            stored_columns.append(column_parts[0].strip('"`[]'))
+                    column_index = stored_columns.index(column_name)
                 break
 
         database_file.seek((root_page - 1) * page_size)
         table_page = database_file.read(page_size)
-        print(int.from_bytes(table_page[3:5], byteorder="big"))
+        cell_count = int.from_bytes(table_page[3:5], byteorder="big")
+        if is_count:
+            print(cell_count)
+        else:
+            for index in range(cell_count):
+                cell_offset = int.from_bytes(table_page[8 + index * 2:10 + index * 2], byteorder="big")
+                _, cursor = read_varint(table_page, cell_offset)
+                _, cursor = read_varint(table_page, cursor)
+                header_size, header_cursor = read_varint(table_page, cursor)
+                body_offset = cursor + header_size
+                serial_types = []
+                while header_cursor < body_offset:
+                    serial_type, header_cursor = read_varint(table_page, header_cursor)
+                    serial_types.append(serial_type)
+                value_offset = body_offset + sum((serial_type - 13) // 2 for serial_type in serial_types[:column_index])
+                value_length = (serial_types[column_index] - 13) // 2
+                value = table_page[value_offset:value_offset + value_length].decode("utf-8")
+                print(value)
 else:
     print(f"Invalid command: {command}")
