@@ -16,6 +16,18 @@ def read_varint(data, offset):
             return value, offset + index + 1
 
 
+def serial_type_length(serial_type):
+    if serial_type in (0, 8, 9, 10, 11):
+        return 0
+    if serial_type <= 4:
+        return serial_type
+    if serial_type == 5:
+        return 6
+    if serial_type in (6, 7):
+        return 8
+    return (serial_type - 12) // 2
+
+
 database_file_path = sys.argv[1]
 command = sys.argv[2]
 
@@ -102,14 +114,7 @@ elif command.lower().startswith("select "):
                         column_parts = definition.strip().split()
                         if not column_parts or column_parts[0].upper() in {"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"}:
                             continue
-                        is_rowid_alias = (
-                            len(column_parts) >= 4
-                            and column_parts[1].upper() == "INTEGER"
-                            and column_parts[2].upper() == "PRIMARY"
-                            and column_parts[3].upper() == "KEY"
-                        )
-                        if not is_rowid_alias:
-                            stored_columns.append(column_parts[0].strip('"`[]'))
+                        stored_columns.append(column_parts[0].strip('"`[]'))
                     column_index = stored_columns.index(column_name)
                 break
 
@@ -129,8 +134,8 @@ elif command.lower().startswith("select "):
                 while header_cursor < body_offset:
                     serial_type, header_cursor = read_varint(table_page, header_cursor)
                     serial_types.append(serial_type)
-                value_offset = body_offset + sum((serial_type - 13) // 2 for serial_type in serial_types[:column_index])
-                value_length = (serial_types[column_index] - 13) // 2
+                value_offset = body_offset + sum(serial_type_length(serial_type) for serial_type in serial_types[:column_index])
+                value_length = serial_type_length(serial_types[column_index])
                 value = table_page[value_offset:value_offset + value_length].decode("utf-8")
                 print(value)
 else:
