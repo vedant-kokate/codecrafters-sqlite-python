@@ -1,76 +1,74 @@
 [![progress-banner](https://backend.codecrafters.io/progress/sqlite/a4c73ed4-7aa4-44bd-9a0b-c117c8eeaaf7)](https://app.codecrafters.io/users/vedant-kokate?r=2qF)
 
-This is a starting point for Python solutions to the
-["Build Your Own SQLite" Challenge](https://codecrafters.io/challenges/sqlite).
+# SQLite reader in Python
 
-In this challenge, you'll build a barebones SQLite implementation that supports
-basic SQL queries like `SELECT`. Along the way we'll learn about
-[SQLite's file format](https://www.sqlite.org/fileformat.html), how indexed data
-is
-[stored in B-trees](https://jvns.ca/blog/2014/10/02/how-does-sqlite-work-part-2-btrees/)
-and more.
+A program that reads SQLite database files directly, in about 300 lines of Python with no `sqlite3` module. It opens the `.db` file as raw bytes and follows SQLite's [file format](https://www.sqlite.org/fileformat.html): page headers, B-tree pages, variable-length integers and record headers. That is enough to answer simple `SELECT` queries. When the database has an index on the filtered column, it uses the index instead of reading the whole table.
 
-**Note**: If you're viewing this repo on GitHub, head over to
-[codecrafters.io](https://codecrafters.io) to try the challenge.
+It was built for the CodeCrafters [Build Your Own SQLite](https://codecrafters.io/challenges/sqlite) challenge.
 
-# Passing the first stage
+```console
+$ ./your_program.sh sample.db .dbinfo
+database page size: 4096
+number of tables: 3
 
-The entry point for your SQLite implementation is in `app/main.py`. Study and
-uncomment the relevant code, and then run the command below to execute the tests
-on our servers:
+$ ./your_program.sh sample.db .tables
+apples oranges
 
-```sh
-codecrafters submit
+$ ./your_program.sh sample.db "SELECT name, color FROM apples WHERE color = 'Yellow'"
+Golden Delicious|Yellow
+
+$ ./your_program.sh sample.db "SELECT COUNT(*) FROM oranges"
+6
 ```
 
-Time to move on to the next stage!
+(`.dbinfo` reports 3 tables, not 2, because it counts every row in the schema table, and SQLite's internal `sqlite_sequence` table has a row there too. `.tables` hides names that start with `sqlite_`.)
 
-# Stage 2 & beyond
+## What it supports
 
-Note: This section is for stages 2 and beyond.
+- `.dbinfo`: the page size, read from byte 16 of the file header, and the number of schema entries
+- `.tables`: the names of the user's tables
+- `SELECT COUNT(*) FROM t`
+- `SELECT a, b FROM t`
+- `SELECT a, b FROM t WHERE col = 'value'`
 
-1. Ensure you have `uv` installed locally
-1. Run `./your_program.sh` to run your program, which is implemented in
-   `app/main.py`.
-1. Run `codecrafters submit` to submit your solution to CodeCrafters. Test
-   output will be streamed to your terminal.
+## How a query runs
 
-# Sample Databases
+**1. Find the table.** Page 1 holds `sqlite_schema`. Each row in it has a type, a name, the table name, the root page number and the `CREATE` statement. The program finds the row for the table in the query. It works out the column order by splitting the `CREATE TABLE` text on commas.
 
-To make it easy to test queries locally, we've added a sample database in the
-root of this repository: `sample.db`.
+A column declared `INTEGER PRIMARY KEY` gets special handling. SQLite stores that value as the row's *rowid* and leaves `NULL` in the record, so the program reads those columns from the rowid.
 
-This contains two tables: `apples` & `oranges`. You can use this to test your
-implementation for the first 6 stages.
+**2. Scan the table.** Without a usable index, it walks the table's B-tree. Interior pages (type `0x05`) contain only child page numbers plus a right-most pointer. Leaf pages (type `0x0D`) contain the rows. Each row starts with a varint for the payload size and a varint for the rowid. Then comes a record header listing one *serial type* per column, and the serial type gives each value's length (`(n-13)/2` bytes for text, and so on).
 
-You can explore this database by running queries against it like this:
+`COUNT(*)` adds up the cell count in each leaf page's header and never reads the rows themselves.
 
-```sh
-$ sqlite3 sample.db "select id, name from apples"
-1|Granny Smith
-2|Fuji
-3|Honeycrisp
-4|Golden Delicious
-```
+**3. Or use an index.** If the schema has an index named `idx_<table>_<column>` for the `WHERE` column, the program uses it in two steps:
 
-There are two other databases that you can use:
+- **Search the index B-tree** (interior `0x02`, leaf `0x0A`). Index keys are sorted, so on each interior page it finds the run of keys equal to the value. It then visits only the children around that run, instead of every child.
+- **Look up each matching rowid** in the table B-tree. At each interior page it follows the first child whose key is greater than or equal to the rowid. That reads only a few pages per row, instead of scanning the whole table.
 
-1. `superheroes.db`:
-   - This is a small version of the test database used in the table-scan stage.
-   - It contains one table: `superheroes`.
-   - It is ~1MB in size.
-1. `companies.db`:
-   - This is a small version of the test database used in the index-scan stage.
-   - It contains one table: `companies`, and one index: `idx_companies_country`
-   - It is ~7MB in size.
+**Varints.** SQLite's variable-length integers hold 7 bits per byte for up to 8 bytes. The 9th byte, if present, holds a full 8 bits. `read_varint` handles both cases.
 
-These aren't included in the repository because they're large in size. You can
-download them by running this script:
+## Limitations
+
+- Values are decoded as UTF-8 text. Rowid columns print correctly, but integer and float columns stored in the record don't.
+- `WHERE` supports only one equality condition: `col = 'value'`.
+- `COUNT(*)` with a `WHERE` but no matching index ignores the `WHERE` and counts every row.
+- An index is found only by its `idx_<table>_<column>` name, and keys are compared as text.
+- No overflow pages, so a row too big to fit in its page is read incorrectly.
+- Splitting the `CREATE TABLE` text on commas breaks on types like `DECIMAL(10,2)`.
+- The query is parsed by splitting it on whitespace. There is no real SQL parser.
+
+## Running it
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer. `sample.db` is in the repo. To try the index path on bigger databases, `download_sample_databases.sh` fetches `superheroes.db` (~1 MB) and `companies.db` (~7 MB):
 
 ```sh
 ./download_sample_databases.sh
+./your_program.sh companies.db "SELECT id, name FROM companies WHERE country = 'eritrea'"
+# 5729848|zara mining share company
+# 6634629|asmara rental
+# 121311|unilink s.c.
+# 2102438|orange asmara it solutions
 ```
 
-If the script doesn't work for some reason, you can download the databases
-directly from
-[codecrafters-io/sample-sqlite-databases](https://github.com/codecrafters-io/sample-sqlite-databases).
+These are the same four rows `sqlite3` returns. The query takes about 50 ms on a 7 MB file because it goes through `idx_companies_country`. The rows come out in the order the index search reaches them, not sorted by rowid.
